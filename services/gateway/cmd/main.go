@@ -11,6 +11,7 @@ import (
 
 	hrv1 "github.com/aymane-belassiria/hr-platform/gen/go/hr/v1"
 	"github.com/aymane-belassiria/hr-platform/services/gateway/internal/api"
+	"github.com/aymane-belassiria/hr-platform/services/gateway/internal/cache"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -20,6 +21,14 @@ func main() {
 	defer stop()
 	grpcAddr := env("EMPLOYEE_GRPC_ADDR", "localhost:50051")
 	httpAddr := env("HTTP_ADDR", ":8080")
+	redisAddr := env("REDIS_ADDR", "localhost:6379")
+
+	//redis connection
+	store, err := cache.New(ctx, redisAddr)
+	if err != nil {
+		log.Fatalf("redis: %v", err)
+	}
+	defer store.Close()
 
 	//grpc connection
 
@@ -32,7 +41,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              httpAddr,
-		Handler:           api.New(hrv1.NewEmployeeServiceClient(conn)).Routes(),
+		Handler:           api.New(hrv1.NewEmployeeServiceClient(conn), store).Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

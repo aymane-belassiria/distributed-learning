@@ -4,20 +4,30 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"time"
 
 	hrv1 "github.com/aymane-belassiria/hr-platform/gen/go/hr/v1"
+	"github.com/aymane-belassiria/hr-platform/services/gateway/internal/cache"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
+var protoJSON = protojson.MarshalOptions{UseProtoNames: true}
+
+const (
+	employeesListKey = "employees:list"
+	employeesListTTL = time.Minute
+)
+
 type Handler struct {
 	employees hrv1.EmployeeServiceClient
+	cache     cache.Store
 }
 
-func New(employees hrv1.EmployeeServiceClient) *Handler {
-	return &Handler{employees: employees}
+func New(employees hrv1.EmployeeServiceClient, store cache.Store) *Handler {
+	return &Handler{employees: employees, cache: store}
 }
 
 func (h *Handler) Routes() http.Handler {
@@ -34,15 +44,28 @@ func (h *Handler) healtz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) listEmployees(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if b, found, err := h.cache.Get(ctx, employeesListKey); err == nil && found {
+		writeCache(w, b, "HIT")
+	}
 	resp, err := h.employees.ListEmployees(r.Context(), &hrv1.ListEmployeesRequest{PageSize: 50})
 	if err != nil {
 		writeGRPCError(w, err)
 		return
 	}
-	writeProto(w, http.StatusOK, resp)
+	// writeProto(w, http.StatusOK, resp)
+	b, err := protojson.Marshal(resp)
+	if err != nil {
+		writeGRPCError(w, err)
+		return
+	}
+
+	h.cache.Set(ctx, employeesListKey, b, employeesListTTL)
+	writeCache(w, b, "MISS")
 }
 
 func (h *Handler) createEmployee(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	defer r.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -59,6 +82,7 @@ func (h *Handler) createEmployee(w http.ResponseWriter, r *http.Request) {
 		writeGRPCError(w, err)
 		return
 	}
+	h.cache.Delete(ctx, employeesListKey)
 	writeProto(w, http.StatusCreated, resp)
 }
 
@@ -70,7 +94,7 @@ func (h *Handler) getEmployee(w http.ResponseWriter, r *http.Request) {
 		writeGRPCError(w, err)
 		return
 	}
-	writeJson(w, http.StatusOK, resp)
+	writeProto(w, http.StatusOK, resp)
 }
 
 // helpers
@@ -101,12 +125,19 @@ func writeJson(w http.ResponseWriter, code int, v any) {
 }
 
 func writeProto(w http.ResponseWriter, code int, msg proto.Message) {
-	b, err := protojson.Marshal(msg)
+	b, err := protoJSON.Marshal(msg)
 	if err != nil {
 		writeJson(w, http.StatusInternalServerError, map[string]string{"error": "encode response"})
 		return
 	}
-	w.Header().Set("Conent-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_,_ = w.Write(b)
+	_, _ = w.Write(b)
+}
+
+func writeCache(w http.ResponseWriter, b []byte, cacheStatus string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", cacheStatus)
+	w.WriteHeader(http.StatusOK)
+	w.Write(b)
 }
